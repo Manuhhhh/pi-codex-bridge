@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getCurrentSystemPrompt, type ImageContent, type Message, type TextContent, type ToolResultMessage } from "@earendil-works/pi-ai";
+import { PI_TOOL_NAMESPACE } from "./codex-policy.js";
 import { PROVIDER_ID } from "./models.js";
 import type { JsonObject } from "./protocol.js";
 
@@ -86,52 +87,82 @@ export function afterBoundary(messages: readonly Message[], boundary: Boundary):
 	};
 }
 
-function text(content: string | Array<{ type: string; text?: string }>): string {
-	if (typeof content === "string") return content;
-	return content.flatMap((item) => item.type === "text" && typeof item.text === "string" ? [item.text] : []).join("\n");
-}
-
-type ConversationMessage = Exclude<Message, { role: "system" }>;
-
-function historyEntry(message: ConversationMessage): string {
-	if (message.role === "user") return `User:\n${text(message.content)}`;
-	if (message.role === "toolResult") return `Tool result (${message.toolName}):\n${text(message.content)}`;
-	const parts = message.content.flatMap((item) => {
-		if (item.type === "text") return [item.text];
-		if (item.type === "toolCall") return [`[called ${item.name} ${JSON.stringify(item.arguments)}]`];
-		return [];
-	});
-	return `Assistant:\n${parts.join("\n")}`;
-}
-
-function historyImages(message: ConversationMessage): JsonObject[] {
-	if (message.role !== "user" && message.role !== "toolResult") return [];
-	if (typeof message.content === "string") return [];
-	return message.content.flatMap((item) => item.type === "image" ? [imageItem(item)] : []);
-}
-
-/**
- * The first turn of a new thread: every earlier message as replayed text, in
- * order, each message's images right after its own text, then the trailing
- * user messages with their own text and images, so a thread started for a
- * transcript Codex does not hold still sees the whole conversation.
- */
-export function replayInput(messages: readonly Message[]): JsonObject[] {
-	const conversation = messages.filter((message): message is ConversationMessage => message.role !== "system");
-	let start = conversation.length;
-	while (start > 0 && conversation[start - 1].role === "user") start--;
-	const history = conversation.slice(0, start);
-	const trailing = conversation.slice(start).flatMap((message) => message.role === "user" ? userInput(message.content) : []);
-	if (history.length === 0) return trailing;
+/** The pre-injection turn payload, exposed only to existing payload hooks. */
+export function legacyReplayInput(messages: readonly Message[], input: JsonObject[]): JsonObject[] {
+	const history = messages.filter((message) => message.role !== "system");
+	while (history.at(-1)?.role === "user") history.pop();
 	const replay: JsonObject[] = [];
 	let entries = ["Conversation so far, replayed from Pi:"];
 	for (const message of history) {
-		entries.push(historyEntry(message));
-		const images = historyImages(message);
-		if (images.length === 0) continue;
-		replay.push(textItem(entries.join("\n\n")), ...images);
-		entries = [];
+		if (message.role === "assistant") {
+			const parts = message.content.flatMap((item) => {
+				if (item.type === "text") return [item.text];
+				if (item.type === "toolCall") return [`[called ${item.name} ${JSON.stringify(item.arguments)}]`];
+				return [];
+			});
+			entries.push(`Assistant:\n${parts.join("\n")}`);
+		} else if (message.role === "user" || message.role === "toolResult") {
+			const header = message.role === "user" ? "User:" : `Tool result (${message.toolName}):`;
+			const parts = userInput(message.content);
+			entries.push(`${header}\n${parts.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")}`);
+			const images = parts.filter((part) => part.type === "image");
+			if (images.length > 0) {
+				replay.push(textItem(entries.join("\n\n")), ...images);
+				entries = [];
+			}
+		}
 	}
-	if (entries.length > 0) replay.push(textItem(entries.join("\n\n")));
-	return [...replay, ...trailing];
+	if (entries.length > 0 && history.length > 0) replay.push(textItem(entries.join("\n\n")));
+	return [...replay, ...input];
+}
+
+function historyContent(content: string | readonly (TextContent | ImageContent)[]): JsonObject[] {
+	if (typeof content === "string") return [{ type: "input_text", text: content }];
+	return content.map((item): JsonObject => {
+		if (item.type === "text") return { type: "input_text", text: item.text };
+		return { type: "input_image", image_url: `data:${item.mimeType};base64,${item.data}` };
+	});
+}
+
+/** `thread/inject_items` takes Responses API history. Only trailing user
+ * messages start a new turn; historical results never answer live calls. */
+export function replayInput(messages: readonly Message[], piNameByCodexName: ReadonlyMap<string, string>): { history: JsonObject[]; input: JsonObject[] } {
+	const conversation = messages.filter((message) => message.role !== "system");
+	let start = conversation.length;
+	while (start > 0 && conversation[start - 1].role === "user") start--;
+	const input = conversation.slice(start).flatMap((message) => message.role === "user" ? userInput(message.content) : []);
+	const history: JsonObject[] = [];
+	const nameByPiName = new Map(Array.from(piNameByCodexName, ([codex, pi]) => [pi, codex]));
+	const pending = new Map<string, string>();
+	for (const message of conversation.slice(0, start)) {
+		if (message.role === "user") {
+			history.push({ type: "message", role: "user", content: historyContent(message.content) });
+		} else if (message.role === "assistant") {
+			let content: JsonObject[] = [];
+			const flush = () => {
+				if (content.length > 0) history.push({ type: "message", role: "assistant", content });
+				content = [];
+			};
+			for (const item of message.content) {
+				if (item.type === "text") content.push({ type: "output_text", text: item.text });
+				if (item.type !== "toolCall") continue;
+				flush();
+				pending.set(item.id, item.name);
+				history.push({ type: "function_call", call_id: item.id, namespace: PI_TOOL_NAMESPACE, name: nameByPiName.get(item.name) ?? item.name, arguments: JSON.stringify(item.arguments) });
+			}
+			flush();
+		} else if (message.role === "toolResult") {
+			const parts = historyContent(message.content);
+			const output = message.content.length === 1 && message.content[0].type === "text" ? message.content[0].text : parts;
+			if (pending.get(message.toolCallId) === message.toolName) {
+				pending.delete(message.toolCallId);
+				history.push({ type: "function_call_output", call_id: message.toolCallId, output });
+			} else {
+				// A pruned transcript can retain a result without its call. Codex
+				// removes orphan IDs, but keeps explicitly named standalone outputs.
+				history.push({ type: "function_call_output", namespace: PI_TOOL_NAMESPACE, name: nameByPiName.get(message.toolName) ?? message.toolName, output });
+			}
+		}
+	}
+	return { history, input };
 }

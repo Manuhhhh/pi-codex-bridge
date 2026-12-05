@@ -33,7 +33,7 @@ import {
 	type RequestId,
 } from "./protocol.js";
 import { answerToolCalls, type PendingToolCall, type ToolCallAnswer } from "./tool-pairing.js";
-import { afterBoundary, encodeResponseId, findBoundary, replayInput, systemPromptDigest } from "./transcript.js";
+import { afterBoundary, encodeResponseId, findBoundary, legacyReplayInput, replayInput, systemPromptDigest } from "./transcript.js";
 
 /** Threads one bridge keeps state for; the least recently used idle one goes first. */
 export const MAX_THREADS = 16;
@@ -110,7 +110,7 @@ interface ThreadRecord {
 }
 
 type Plan =
-	| { record: ThreadRecord; mode: "turn"; input: JsonObject[] }
+	| { record: ThreadRecord; mode: "turn"; input: JsonObject[]; history?: JsonObject[] }
 	| { record: ThreadRecord; mode: "continue"; input: JsonObject[]; answers: ToolCallAnswer[] };
 
 /** The bridge's one app-server client: none, in its handshake, or connected.
@@ -544,8 +544,9 @@ export class CodexBridge {
 			const resumed = await this.#resumeThread(client, model, boundary.threadId, boundary.turnId, tools);
 			if (resumed !== undefined) return { record: resumed, mode: "turn", input: after!.input };
 		}
+		const { history, input } = replayInput(messages, tools.piNameByCodexName);
 		const started = await this.#startThread(client, model, messages, tools);
-		return { record: started, mode: "turn", input: replayInput(messages) };
+		return { record: started, mode: "turn", input, history };
 	}
 
 	// --- Streams -------------------------------------------------------------
@@ -613,17 +614,32 @@ export class CodexBridge {
 					await untilAborted(open.request("turn/steer", { threadId: claimed.threadId, expectedTurnId: claimed.activeTurnId, input: sent.steer }));
 				}
 			} else {
-				if (plan.input.length === 0) throw new Error("codex-turn-input-empty");
+				const hasHistoryToInject = (plan.history?.length ?? 0) > 0;
+				// Even history with no structured items can have a legacy replay banner.
+				const hookInput = plan.history !== undefined && options?.onPayload !== undefined
+					? legacyReplayInput(messages, structuredClone(plan.input))
+					: undefined;
+				const input = hookInput ?? (plan.history?.length === 0 && plan.input.length === 0
+					? legacyReplayInput(messages, plan.input) : plan.input);
+				if (input.length === 0 && !hasHistoryToInject) throw new Error("codex-turn-input-empty");
+				const originalInput = hookInput === undefined || !hasHistoryToInject ? undefined : JSON.stringify(hookInput);
 				const effort = codexEffort(model, options?.reasoning);
 				const params: JsonObject = {
 					threadId: claimed.threadId,
-					input: plan.input,
+					input,
 					model: model.id,
 					approvalPolicy: APPROVAL_POLICY,
 					environments: [],
 					...(effort === null ? {} : { effort }),
 				};
-				const sent = ((await untilAborted(Promise.resolve(options?.onPayload?.(params, model)))) ?? params) as JsonObject;
+				let sent = ((await untilAborted(Promise.resolve(options?.onPayload?.(params, model)))) ?? params) as JsonObject;
+				// A hook can redact or replace the whole legacy replay. Never inject
+				// its original history if the hook changed what would go on the wire.
+				if (plan.history?.length && (hookInput === undefined ||
+					(sent.threadId === claimed.threadId && JSON.stringify(sent.input) === originalInput))) {
+					await untilAborted(open.request("thread/inject_items", { threadId: claimed.threadId, items: plan.history }));
+					sent = { ...sent, input: plan.input };
+				}
 				const starting = open.requestDecoded("turn/start", sent, decodeTurnStart).then(({ turnId }) => {
 					claimed.activeTurnId = turnId;
 					claimed.lastTurnId = turnId;
