@@ -180,8 +180,10 @@ for (const row of [
 		const [, params] = methods(client, "turn/start").at(-1);
 		assert.equal(params.threadId, row.warm ? "thread-2" : "thread-1");
 		assert.equal(methods(client, "thread/start").at(-1)[1].baseInstructions, row.prompt ?? PROMPT);
-		assert.match(params.input[0].text, /^Conversation so far, replayed from Pi:/);
-		assert.deepEqual(params.input.at(-1), { type: "text", text: "Second", text_elements: [] });
+		const [[, replay]] = methods(client, "thread/inject_items");
+		assert.equal(replay.threadId, params.threadId);
+		assert.deepEqual(replay.items[0], { type: "message", role: "user", content: [{ type: "input_text", text: "First" }] });
+		assert.deepEqual(params.input, [{ type: "text", text: "Second", text_elements: [] }]);
 		assert.equal(methods(client, "turn/steer").length, 0);
 		if (row.calls) {
 			assert.deepEqual(client.responses.at(-1), [`rpc-${row.calls}`, LOST]);
@@ -400,7 +402,10 @@ test("a cold resume of a thread Codex does not hold starts a new thread with the
 	const end = await finish(bridge.streamSimple(model, { messages: [system(), user("First"), boundary, user("Second", 4)] }));
 	assert.equal(end.reason, "stop", end.error?.errorMessage);
 	assert.equal(methods(client, "turn/start").at(-1)[1].threadId, "thread-new");
-	assert.match(methods(client, "turn/start").at(-1)[1].input[0].text, /^Conversation so far/);
+	assert.deepEqual(methods(client, "thread/inject_items")[0][1], { threadId: "thread-new", items: [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "First" }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "earlier" }] },
+	] });
 	await bridge.close();
 });
 
@@ -428,7 +433,10 @@ for (const row of [
 		const [, params] = methods(client, "turn/start").at(-1);
 		assert.equal(params.threadId, row.warm ? "thread-2" : "thread-1");
 		assert.equal(methods(client, "thread/start").length, row.warm ? 2 : 1);
-		if (row.between.stopReason === "stop") assert.match(params.input[0].text, /OTHER-MODEL/);
+		const [[, replay]] = methods(client, "thread/inject_items");
+		assert.equal(replay.threadId, params.threadId);
+		assert.deepEqual(replay.items.at(-1), { type: "message", role: "assistant", content: [{ type: "output_text", text: "OTHER-MODEL" }] });
+		assert.deepEqual(params.input, [{ type: "text", text: "Q3", text_elements: [] }]);
 		await bridge.close();
 	});
 }

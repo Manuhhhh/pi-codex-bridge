@@ -22,6 +22,7 @@ export class FakeClient extends EventEmitter {
 			"thread/start": () => ({ thread: { id: THREAD } }),
 			"thread/resume": (params) => ({ thread: { id: params.threadId }, initialTurnsPage: { data: [] } }),
 			"experimentalFeature/list": () => ({ data: [], nextCursor: null }),
+			"thread/inject_items": () => ({}),
 			"turn/start": () => ({ turn: { id: `turn-${this.#nextTurn++}` } }),
 			"turn/steer": (params) => ({ turnId: params.expectedTurnId }),
 			"turn/interrupt": () => ({}),

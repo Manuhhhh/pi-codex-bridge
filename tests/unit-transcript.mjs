@@ -5,38 +5,29 @@ import { afterBoundary, encodeResponseId, findBoundary, replayInput, systemPromp
 const image = (data) => ({ type: "image", mimeType: "image/png", data });
 const assistant = (stopReason, responseId, extra = {}) => ({ role: "assistant", content: [{ type: "text", text: "answer" }], api: "codex-app-server", provider: "pi-codex", model: "m", stopReason, responseId, timestamp: 3, ...extra });
 
-// Each history message's images follow its own text, so Codex can tell which
-// message held which image.
-test("a new thread's first turn keeps every image beside the message that held it", () => {
-	const input = replayInput([
+test("fresh replay keeps user and tool images in the items that carried them", () => {
+	const { history, input } = replayInput([
 		{ role: "system", content: "prompt", timestamp: 0 },
 		{ role: "user", content: [{ type: "text", text: "look" }, image("AAAA")], timestamp: 1 },
 		assistant("toolUse", undefined, { content: [{ type: "toolCall", id: "c", name: "read", arguments: { path: "x" } }] }),
 		{ role: "toolResult", toolCallId: "c", toolName: "read", content: [image("BBBB")], isError: false, timestamp: 4 },
 		assistant("stop", undefined, { content: [{ type: "text", text: "seen" }] }),
 		{ role: "user", content: [{ type: "text", text: "and this" }, image("CCCC")], timestamp: 5 },
+	], new Map([["read", "read"]]));
+	assert.deepEqual(history, [
+		{ type: "message", role: "user", content: [{ type: "input_text", text: "look" }, { type: "input_image", image_url: "data:image/png;base64,AAAA" }] },
+		{ type: "function_call", namespace: "pi", name: "read", call_id: "c", arguments: '{"path":"x"}' },
+		{ type: "function_call_output", call_id: "c", output: [{ type: "input_image", image_url: "data:image/png;base64,BBBB" }] },
+		{ type: "message", role: "assistant", content: [{ type: "output_text", text: "seen" }] },
 	]);
-	assert.deepEqual(input.map((item) => item.type === "image" ? item.url : "text"), [
-		"text",
-		"data:image/png;base64,AAAA",
-		"text",
-		"data:image/png;base64,BBBB",
-		"text",
-		"text",
-		"data:image/png;base64,CCCC",
-	]);
-	assert.match(input[0].text, /^Conversation so far, replayed from Pi:[^]*look$/);
-	assert.doesNotMatch(input[2].text, /look/);
-	assert.match(input[2].text, /\[called read[^]*Tool result \(read\)/);
-	assert.match(input[4].text, /seen$/);
-	assert.deepEqual(input[5], { type: "text", text: "and this", text_elements: [] });
+	assert.deepEqual(input, [{ type: "text", text: "and this", text_elements: [] }, { type: "image", url: "data:image/png;base64,CCCC" }]);
 });
 
 test("a first message goes to Codex as itself, images included", () => {
-	assert.deepEqual(replayInput([{ role: "user", content: [{ type: "text", text: "hi" }, image("AAAA")], timestamp: 1 }]), [
+	assert.deepEqual(replayInput([{ role: "user", content: [{ type: "text", text: "hi" }, image("AAAA")], timestamp: 1 }], new Map()), { history: [], input: [
 		{ type: "text", text: "hi", text_elements: [] },
 		{ type: "image", url: "data:image/png;base64,AAAA" },
-	]);
+	] });
 });
 
 test("only a clean pi-codex message with the bridge's id is a boundary", () => {

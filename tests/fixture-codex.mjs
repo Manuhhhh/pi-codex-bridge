@@ -90,10 +90,12 @@ for (const version of supportedCodexVersions()) {
 		assert.match(JSON.stringify(toolOutput.output), /FIXTURE-VALUE/);
 		await first.close();
 
-		// A fresh bridge and app-server: the cold resume path.
-		transcript.push(answer.message, user("And again", 9));
+		// Pi kept only the boundary; its digest was written by the released bridge
+		// for the fixture prompt "Use the declared tools.". Codex still has the rest.
+		const savedBoundary = { ...answer.message, responseId: answer.message.responseId.replace(/:[^:]+$/, ":dbfae4db0a49c8b2") };
+		const compacted = [transcript[0], savedBoundary, user("And again", 9)];
 		const second = world.newBridge();
-		const resumed = await finish(second.streamSimple(model, { messages: transcript }));
+		const resumed = await finish(second.streamSimple(model, { messages: compacted }));
 		assert.equal(resumed.reason, "stop", resumed.error?.errorMessage);
 		assert.equal(resumed.message.content.at(-1).text, "second answer");
 		await second.close();
@@ -101,6 +103,10 @@ for (const version of supportedCodexVersions()) {
 		const methods = world.sentMethods();
 		assert.equal(methods.filter((method) => method === "thread/start").length, 1);
 		assert.equal(methods.filter((method) => method === "thread/resume").length, 1);
+		assert.equal(methods.includes("thread/inject_items"), false);
+		assert.match(JSON.stringify(world.mock.requests[2].body.input), /FIXTURE-VALUE/);
+		const submitted = world.children.flatMap(({ sent }) => sent.flatMap((chunk) => chunk.split("\n").filter(Boolean).map((line) => JSON.parse(line))));
+		assert.equal(submitted.filter((frame) => JSON.stringify(frame).includes("FIXTURE-VALUE")).length, 1);
 		assert.equal(methods.filter((method) => method === "config/read").length, 2);
 		assert.deepEqual(world.startedMarkers(), []);
 
