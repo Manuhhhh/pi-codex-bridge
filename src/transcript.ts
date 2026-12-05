@@ -29,12 +29,10 @@ export function encodeResponseId(threadId: string, turnId: string, toolSignature
 	return `${RESPONSE_ID_PREFIX}:${threadId}:${turnId}:${toolSignature}:${promptDigest}`;
 }
 
-/** The standalone bridge writes the versioned digest. Older package builds
- * wrote the plain digest for the same system prompt. */
-export function systemPromptDigest(messages: readonly Message[], format: "standalone" | "legacy" = "standalone"): string {
-	const hash = createHash("sha256");
-	if (format === "standalone") hash.update("pi-edit-guidance-v1\0");
-	return hash.update(getCurrentSystemPrompt(messages)).digest("hex").slice(0, 16);
+/** Marks threads that started with the bridge's Pi edit guidance. Older
+ * rollouts have no such instructions and must start a fresh thread. */
+export function systemPromptDigest(messages: readonly Message[]): string {
+	return createHash("sha256").update("pi-edit-guidance-v1\0").update(getCurrentSystemPrompt(messages)).digest("hex").slice(0, 16);
 }
 
 /** The latest pi-codex assistant message that ended cleanly. An errored or

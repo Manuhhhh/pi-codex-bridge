@@ -90,10 +90,8 @@ for (const version of supportedCodexVersions()) {
 		assert.match(JSON.stringify(toolOutput.output), /FIXTURE-VALUE/);
 		await first.close();
 
-		// Pi kept only the boundary; its digest was written by the released bridge
-		// for the fixture prompt "Use the declared tools.". Codex still has the rest.
-		const savedBoundary = { ...answer.message, responseId: answer.message.responseId.replace(/:[^:]+$/, ":dbfae4db0a49c8b2") };
-		const compacted = [transcript[0], savedBoundary, user("And again", 9)];
+		// Pi kept only the standalone boundary; Codex still has the rest.
+		const compacted = [transcript[0], answer.message, user("And again", 9)];
 		const second = world.newBridge();
 		const resumed = await finish(second.streamSimple(model, { messages: compacted }));
 		assert.equal(resumed.reason, "stop", resumed.error?.errorMessage);

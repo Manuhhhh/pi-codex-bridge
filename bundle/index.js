@@ -814,10 +814,8 @@ var RESPONSE_ID_PREFIX = "codex-thread";
 function encodeResponseId(threadId, turnId, toolSignature, promptDigest) {
   return `${RESPONSE_ID_PREFIX}:${threadId}:${turnId}:${toolSignature}:${promptDigest}`;
 }
-function systemPromptDigest(messages, format = "standalone") {
-  const hash = createHash2("sha256");
-  if (format === "standalone") hash.update("pi-edit-guidance-v1\0");
-  return hash.update(getCurrentSystemPrompt(messages)).digest("hex").slice(0, 16);
+function systemPromptDigest(messages) {
+  return createHash2("sha256").update("pi-edit-guidance-v1\0").update(getCurrentSystemPrompt(messages)).digest("hex").slice(0, 16);
 }
 function findBoundary(messages) {
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -1315,7 +1313,7 @@ Codex could not load its configuration for CODEX_HOME=${this.codexHome}. Run \`c
     const record = boundary === void 0 ? void 0 : this.#threads.get(boundary.threadId);
     if (record?.streaming) throw new Error(`codex-thread-busy thread=${record.threadId}`);
     const after = boundary === void 0 ? void 0 : afterBoundary(messages, boundary);
-    const matches = boundary !== void 0 && after.clean && boundary.toolSignature === tools.signature && (boundary.promptDigest === promptDigest || boundary.promptDigest === systemPromptDigest(messages, "legacy"));
+    const matches = boundary !== void 0 && after.clean && boundary.toolSignature === tools.signature && boundary.promptDigest === promptDigest;
     let plan;
     if (matches && record !== void 0) {
       if (boundary.stopReason === "toolUse" && record.activeTurnId === boundary.turnId && boundary.model === model.id && sameBatch(boundary.toolCallIds, record.pending)) {
@@ -1335,7 +1333,7 @@ Codex could not load its configuration for CODEX_HOME=${this.codexHome}. Run \`c
     }
     const { history, input } = replayInput(messages, tools.piNameByCodexName);
     const started = await this.#startThread(client, model, messages, tools);
-    return { record: started, mode: "turn", input, ...history.length > 0 ? { history } : {} };
+    return { record: started, mode: "turn", input, history };
   }
   // --- Streams -------------------------------------------------------------
   async #run(stream, model, context, options) {
@@ -1391,20 +1389,22 @@ Codex could not load its configuration for CODEX_HOME=${this.codexHome}. Run \`c
           await untilAborted(open.request("turn/steer", { threadId: claimed.threadId, expectedTurnId: claimed.activeTurnId, input: sent.steer }));
         }
       } else {
-        if (plan.input.length === 0 && plan.history === void 0) throw new Error("codex-turn-input-empty");
-        const hookInput = plan.history !== void 0 && options?.onPayload !== void 0 ? legacyReplayInput(messages, plan.input) : void 0;
-        const originalInput = hookInput === void 0 ? void 0 : JSON.stringify(hookInput);
+        const hasHistoryToInject = (plan.history?.length ?? 0) > 0;
+        const hookInput = plan.history !== void 0 && options?.onPayload !== void 0 ? legacyReplayInput(messages, structuredClone(plan.input)) : void 0;
+        const input = hookInput ?? (plan.history?.length === 0 && plan.input.length === 0 ? legacyReplayInput(messages, plan.input) : plan.input);
+        if (input.length === 0 && !hasHistoryToInject) throw new Error("codex-turn-input-empty");
+        const originalInput = hookInput === void 0 || !hasHistoryToInject ? void 0 : JSON.stringify(hookInput);
         const effort = codexEffort(model, options?.reasoning);
         const params = {
           threadId: claimed.threadId,
-          input: hookInput ?? plan.input,
+          input,
           model: model.id,
           approvalPolicy: APPROVAL_POLICY,
           environments: [],
           ...effort === null ? {} : { effort }
         };
         let sent = await untilAborted(Promise.resolve(options?.onPayload?.(params, model))) ?? params;
-        if (plan.history !== void 0 && (hookInput === void 0 || sent.threadId === claimed.threadId && JSON.stringify(sent.input) === originalInput)) {
+        if (plan.history?.length && (hookInput === void 0 || sent.threadId === claimed.threadId && JSON.stringify(sent.input) === originalInput)) {
           await untilAborted(open.request("thread/inject_items", { threadId: claimed.threadId, items: plan.history }));
           sent = { ...sent, input: plan.input };
         }

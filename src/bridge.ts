@@ -526,8 +526,7 @@ export class CodexBridge {
 		const record = boundary === undefined ? undefined : this.#threads.get(boundary.threadId);
 		if (record?.streaming) throw new Error(`codex-thread-busy thread=${record.threadId}`);
 		const after = boundary === undefined ? undefined : afterBoundary(messages, boundary);
-		const matches = boundary !== undefined && after!.clean && boundary.toolSignature === tools.signature &&
-			(boundary.promptDigest === promptDigest || boundary.promptDigest === systemPromptDigest(messages, "legacy"));
+		const matches = boundary !== undefined && after!.clean && boundary.toolSignature === tools.signature && boundary.promptDigest === promptDigest;
 		let plan: Plan | undefined;
 		if (matches && record !== undefined) {
 			if (boundary.stopReason === "toolUse" && record.activeTurnId === boundary.turnId && boundary.model === model.id && sameBatch(boundary.toolCallIds, record.pending)) {
@@ -547,7 +546,7 @@ export class CodexBridge {
 		}
 		const { history, input } = replayInput(messages, tools.piNameByCodexName);
 		const started = await this.#startThread(client, model, messages, tools);
-		return { record: started, mode: "turn", input, ...(history.length > 0 ? { history } : {}) };
+		return { record: started, mode: "turn", input, history };
 	}
 
 	// --- Streams -------------------------------------------------------------
@@ -615,15 +614,19 @@ export class CodexBridge {
 					await untilAborted(open.request("turn/steer", { threadId: claimed.threadId, expectedTurnId: claimed.activeTurnId, input: sent.steer }));
 				}
 			} else {
-				if (plan.input.length === 0 && plan.history === undefined) throw new Error("codex-turn-input-empty");
+				const hasHistoryToInject = (plan.history?.length ?? 0) > 0;
+				// Even history with no structured items can have a legacy replay banner.
 				const hookInput = plan.history !== undefined && options?.onPayload !== undefined
-					? legacyReplayInput(messages, plan.input)
+					? legacyReplayInput(messages, structuredClone(plan.input))
 					: undefined;
-				const originalInput = hookInput === undefined ? undefined : JSON.stringify(hookInput);
+				const input = hookInput ?? (plan.history?.length === 0 && plan.input.length === 0
+					? legacyReplayInput(messages, plan.input) : plan.input);
+				if (input.length === 0 && !hasHistoryToInject) throw new Error("codex-turn-input-empty");
+				const originalInput = hookInput === undefined || !hasHistoryToInject ? undefined : JSON.stringify(hookInput);
 				const effort = codexEffort(model, options?.reasoning);
 				const params: JsonObject = {
 					threadId: claimed.threadId,
-					input: hookInput ?? plan.input,
+					input,
 					model: model.id,
 					approvalPolicy: APPROVAL_POLICY,
 					environments: [],
@@ -632,7 +635,7 @@ export class CodexBridge {
 				let sent = ((await untilAborted(Promise.resolve(options?.onPayload?.(params, model)))) ?? params) as JsonObject;
 				// A hook can redact or replace the whole legacy replay. Never inject
 				// its original history if the hook changed what would go on the wire.
-				if (plan.history !== undefined && (hookInput === undefined ||
+				if (plan.history?.length && (hookInput === undefined ||
 					(sent.threadId === claimed.threadId && JSON.stringify(sent.input) === originalInput))) {
 					await untilAborted(open.request("thread/inject_items", { threadId: claimed.threadId, items: plan.history }));
 					sent = { ...sent, input: plan.input };

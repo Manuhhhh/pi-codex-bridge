@@ -48,6 +48,62 @@ for (const version of supportedCodexVersions()) {
 	});
 }
 
+for (const version of supportedCodexVersions()) {
+	for (const emptyHistory of [false, true]) {
+		test(`codex ${version}: fresh replay honors ${emptyHistory ? "the hook's empty-history rewrite" : "the hook's returned clone"}`, { timeout: 30_000 }, async (t) => {
+			const world = await fixtureWorld(`replay-hook-input-${version}`, { codex: fixtureCodex(version) });
+			t.after(() => world.close());
+			const bridge = world.newBridge();
+			const model = piModel(world.model);
+			const messages = [system([readTool]), {
+				role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: 3,
+				stopReason: emptyHistory ? "aborted" : "stop", content: emptyHistory ? [] : [{ type: "text", text: answerText }],
+			}, user(next, 4)];
+			const expected = emptyHistory ? "safe replacement" : next;
+			const answer = await finish(bridge.streamSimple(model, { messages }, {
+				onPayload(payload) {
+					assert.match(payload.input[0].text, /^Conversation so far, replayed from Pi:\n\nAssistant:\n/);
+					if (emptyHistory) return { ...payload, input: [{ ...payload.input.at(-1), text: expected }] };
+					const returned = structuredClone(payload);
+					payload.input.at(-1).text = "discarded edit";
+					return returned;
+				},
+			}));
+			assert.equal(answer.reason, "stop", answer.error?.errorMessage);
+			assert.equal(world.sentMethods().includes("thread/inject_items"), !emptyHistory);
+			const [{ body }] = world.mock.requests.filter(({ url }) => url === "/v1/responses");
+			const actual = body.input.filter(({ role }) => role === "user").flatMap(({ content }) => content.map(({ text }) => text));
+			assert.deepEqual(actual.filter((text) => !text?.startsWith("<environment_context>\n")), [expected]);
+			await bridge.close();
+		});
+	}
+
+	test(`codex ${version}: pre-guidance boundary rebuilds with hook redaction`, { timeout: 30_000 }, async (t) => {
+		const world = await fixtureWorld(`replay-pre-guidance-${version}`, { codex: fixtureCodex(version) });
+		t.after(() => world.close());
+		const model = piModel(world.model);
+		const marker = "history excluded by the hook";
+		const first = world.newBridge();
+		const messages = [system([readTool]), user(marker)];
+		const initial = await finish(first.streamSimple(model, { messages }));
+		assert.equal(initial.reason, "stop", initial.error?.errorMessage);
+		await first.close();
+		const legacy = { ...initial.message, responseId: initial.message.responseId.replace(/:[^:]+$/, ":dbfae4db0a49c8b2") };
+		const second = world.newBridge();
+		const rebuilt = await finish(second.streamSimple(model, { messages: [...messages, legacy, user(next)] }, {
+			onPayload: (payload) => ({ ...payload, input: [{ type: "text", text: "safe replacement", text_elements: [] }] }),
+		}));
+		assert.equal(rebuilt.reason, "stop", rebuilt.error?.errorMessage);
+		assert.equal(world.sentMethods().filter((method) => method === "thread/start").length, 2);
+		assert.equal(world.sentMethods().includes("thread/resume"), false);
+		assert.equal(world.sentMethods().includes("thread/inject_items"), false);
+		const input = JSON.stringify(world.mock.requests.at(-1).body.input);
+		assert.match(input, /safe replacement/);
+		assert.ok(!input.includes(marker));
+		await second.close();
+	});
+}
+
 const cases = supportedCodexVersions().flatMap((version) => [true, false].flatMap((hasPrompt) =>
 	[true, false].map((hasHook) => ({ version, hasPrompt, hasHook }))));
 for (const { version, hasPrompt, hasHook } of cases) {

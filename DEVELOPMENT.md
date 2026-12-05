@@ -51,7 +51,7 @@ Codex stores a thread's dynamic tools in `CODEX_HOME` with the thread. `thread/r
 
 Each Pi assistant message stores `codex-thread:<thread>:<turn>:<tool signature>:<prompt digest>` as its `responseId`. The tool signature and the prompt digest name what Codex fixes at thread start: the dynamic tools, and the system prompt sent as `baseInstructions`, which `turn/start` cannot change. The latest such message that ended with `stop` or `toolUse` is the boundary. The bridge reuses the boundary's thread only when all of these hold:
 
-- the signature matches Pi's current tools and the digest matches Pi's current system prompt;
+- the signature matches Pi's current tools and the versioned digest matches Pi's current system prompt; boundaries from before the standalone bridge added Pi edit guidance start fresh;
 - only user messages, and for a `toolUse` boundary that turn's tool results, follow the boundary: another model's turn, or a pi-codex message that errored or was aborted, means Codex lacks part of the transcript;
 - the thread's latest turn is the boundary's turn: the bridge's own record in the same process, or the `initialTurnsPage` of a cold resume. A cold resume of a thread the `CODEX_HOME` does not hold (Codex replies `no rollout found for thread id`) counts as a mismatch;
 - for a tool continuation, the boundary's model is the selected model, because tool answers and `turn/steer` carry no model, and the boundary's tool calls are the batch Codex waits on, so a return to an earlier batch of the same turn is not answered with that batch's results. A new turn names its model in `turn/start`, so a model switch alone does not end a thread.
